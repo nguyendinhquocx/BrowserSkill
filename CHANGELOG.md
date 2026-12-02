@@ -7,6 +7,17 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Synchronized tab lifecycle state across the extension and daemon (`controller.ts`, `background.ts`, `session-manager/manager.ts`, `bsk-protocol`, `daemon/{ws,scopes,run_log,intent_wal}.rs`): `tool.tab_create(active: false)` now preserves an existing live default tab in `CooperationController` (matching daemon `scopes` and `run_log`), and new owner-verified `session.tab_closed` and `session.tab_replaced` WS events evict dead tab caches and atomically migrate `active_tab_id`, `run_log`, and `IntentWal` `DISPATCHED`/`UNKNOWN` freezes across Chrome tab closures and prerender/Memory Saver tab replacements.
+- Hardened the daemon Intent WAL and per-session tool queue (`intent_wal.rs`, `queue.rs`, `tool_pipeline.rs`): mutating tool dispatches now fail closed (`protocol_error` / `intent_wal_write_failed`, `dispatched: false`) with clean rollback when `intent_ledger.jsonl` cannot be written instead of dispatching unlogged mutations, and per-session queue workers now reserve the busy slot before gating/WAL persistence and settle+flush `IntentTicket` (`SETTLED`/`UNKNOWN`) before clearing `busy`, closing the race window where concurrent callers or `bsk debug wait` could slip past an unresolved `UNKNOWN` freeze.
+- Fixed `packages/vom`'s `isNoisyText` dropping ordinary Chinese/English form labels (`"开始"`, `"结束"`, `"登录"`, `"header"`, `"nav"`) and URL contexts (`https://...`), fixed wide horizontally-scrolled tables triggering false `virtual_row_recycled` click refusals in `row-anchor-spec.ts` when the first column scrolls past `-500px`, and fixed `bsk open` / MCP `bsk_session(action="open")` silently returning success on navigation timeout (`reached: "timeout"`) and clamping explicit short `timeout_ms` values up to 30,000ms.
+- Fixed Rust VOM parsing (`recipe::vom` and `daemon::run_log`) failing on `[field: "..."]` labels and unnamed controls without a leading space after the role token, restoring Recipe matching for caption-bound inputs and ensuring `="•••"` password masking is always recorded; also updated `run_log` context tracking on slim `delta` replies and expanded `vom_contract.json` across v0.5/v0.6 VOM annotations.
+- Fixed `scripts/release.mjs` updating and staging only `CHANGELOG.md` while omitting `CHANGELOG.zh-CN.md`, aligned `scripts/check-crate-skill.mjs` with the canonical 2,000-byte `SKILL.md` budget, added root `AGENTS.md` guardrails, and removed stale protocol/CLI references from repository docs and Rust test fixtures.
+- Fixed `bsk click`, `bsk hover` and the other commands that resolve `--selector` the same way (`fill`, `press`, `select`, `scroll-to`, `wheel`, `wait-for-element`) reporting a selector Chrome cannot parse, such as Playwright's `button:has-text("Go")` or `text=Go`, as `cdp_failed` with the raw `{"code":-32000,"message":"DOM Error while querying"}`: they now return `invalid_params` with `Invalid CSS selector: …`, as `bsk read` and `bsk extract` already did (#848).
+
 ## [0.6.0] - 2026-11-30
 
 ### Added

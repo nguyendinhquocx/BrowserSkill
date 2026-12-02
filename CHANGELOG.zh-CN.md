@@ -3,6 +3,17 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 修复
+
+- 打通扩展与 daemon 跨进程标签页生命周期同步（`controller.ts`、`background.ts`、`session-manager/manager.ts`、`bsk-protocol`、`daemon/{ws,scopes,run_log,intent_wal}.rs`）：`tool.tab_create(active: false)` 在已有活跃默认标签页时不再覆盖 `CooperationController` 的默认标签页（与 daemon `scopes`/`run_log` 语义对齐）；新增经属主校验的 `session.tab_closed` 与 `session.tab_replaced` WS 事件，在用户手动关闭标签页或 Chrome prerender / Memory Saver 替换标签页 ID 时实时清理失效缓存并原子迁移 `active_tab_id`、`run_log` 与 `IntentWal` 的 `DISPATCHED`/`UNKNOWN` 冻结态。
+- 加固 daemon Intent WAL 与每会话工具队列（`intent_wal.rs`、`queue.rs`、`tool_pipeline.rs`）：当 `intent_ledger.jsonl` 无法写入时，写操作派发改为 fail-closed（返回 `protocol_error` / `intent_wal_write_failed`、`dispatched: false` 并回滚内存态而不污染 `UNKNOWN`），不再放行未落盘的写操作；同时每会话队列 worker 改为先占用 `busy` 槽位再执行 WAL 闸门与落盘，并在 `clear_busy` 前完成 `IntentTicket` 的 `SETTLED`/`UNKNOWN` 结算与落盘，彻底消除并发调用或 `bsk debug wait` 绕过未决 `UNKNOWN` 冻结的竞态窗口。
+- 修复 `packages/vom` 中 `isNoisyText` 误杀中文/英文常见表单标签（`"开始"`、`"结束"`、`"登录"`、`"header"`、`"nav"`）与 URL 上下文（`https://...`）的问题；修复宽数据表在 `overflow-x: auto` 容器横向滚动超过 500px 后 `row-anchor-spec.ts` 跳列误报 `virtual_row_recycled` 拒绝点击的问题；修复 `bsk open` 与 MCP `bsk_session(action="open")` 忽略导航超时（`reached: "timeout"`）静默返回成功且将用户显式短 `timeout_ms` 强行拉高至 30,000ms 的问题。
+- 修复 Rust 侧 VOM 解析器（`recipe::vom` 与 `daemon::run_log`）无法解析 `[field: "..."]` 绑定标签以及无引号名称控件（因缺少前导空格导致 `[filled] ="•••"` 漏判）的问题，恢复无标签输入框的 Recipe 唯一匹配与密码掩码 `="•••"` 敏感标记记录；同步修复 `run_log` 在无正文补丁的 `delta` 回执下未更新 `tab.context` 的问题，并将 v0.5/v0.6 VOM 语法全量补入跨语言契约夹具 `vom_contract.json`。
+- 修复 `scripts/release.mjs` 仅更新并暂存 `CHANGELOG.md` 而遗漏 `CHANGELOG.zh-CN.md` 的问题，统一 `scripts/check-crate-skill.mjs` 的 `SKILL.md` 2,000 字节上限校验，新增根目录 `AGENTS.md` 工程护栏，并清理文档与 Rust 测试中过期的协议/CLI 说明及假 VOM 语法。
+- 修复 `bsk click`、`bsk hover` 以及以同样方式解析 `--selector` 的其他命令（`fill`、`press`、`select`、`scroll-to`、`wheel`、`wait-for-element`）在选择器无法被 Chrome 解析时（例如 Playwright 写法的 `button:has-text("Go")` 或 `text=Go`）报 `cdp_failed` 并附带原始内容 `{"code":-32000,"message":"DOM Error while querying"}` 的问题：现在返回 `invalid_params` 和 `Invalid CSS selector: …`，与 `bsk read`、`bsk extract` 原有的行为一致（#848）。
+
 ## [0.6.0] - 2026-11-30
 
 ### 新增
