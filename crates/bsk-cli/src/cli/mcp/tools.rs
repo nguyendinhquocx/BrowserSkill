@@ -895,6 +895,8 @@ struct SessionArgs {
     /// open: lifecycle phase to wait for during navigation (load, domcontentloaded, networkidle,
     /// commit). Defaults to load.
     wait_until: Option<WaitUntil>,
+    /// sync: omit a fully cached unchanged VOM if you hold the previous observation.
+    compact: Option<bool>,
     /// sync: filter VOM lines to snippets containing any of these literal substrings.
     match_text: Option<Vec<String>>,
     /// sync: context lines around each match_text hit (default 12).
@@ -1426,6 +1428,7 @@ async fn session(
                         "wait_for",
                         "wait_not",
                         "timeout_ms",
+                        "compact",
                         "match_text",
                         "context_lines",
                     ],
@@ -1565,7 +1568,13 @@ async fn session(
                 let should_hydrate = reply.get("kind").and_then(Value::as_str) == Some("unchanged")
                     || has_wait_conditions
                     || has_match_text;
-                if should_hydrate {
+                if args.compact == Some(true)
+                    && !has_wait_conditions
+                    && !has_match_text
+                    && orchestration::can_omit_cached_vom(&reply, sync_scope_meta.as_ref())
+                {
+                    reply["vom_omitted"] = Value::Bool(true);
+                } else if should_hydrate {
                     orchestration::hydrate_cached_observation(&mut reply, sync_scope_meta.as_ref());
                 }
                 if let Some(needles) = args.match_text.filter(|v| !v.is_empty()) {
@@ -2349,7 +2358,9 @@ struct InteractArgs {
     /// delta_x, delta_y. drag: source and target ({ref} or {selector}) or delta ({x, y}), mode,
     /// hold_ms. upload: files (array of paths), optional mode (input|drop; prefer the observed @eN
     /// ref of the visible upload button/trigger, or target input[type=file] directly via selector
-    /// even when hidden). download: out path, optional overwrite. All accept timeout_ms.
+    /// even when hidden). download: out path, optional overwrite. For in-page clicks and
+    /// key presses, no_popup_tracking=true skips waiting for and claiming new tabs.
+    /// All accept timeout_ms.
     #[serde(default)]
     params: Map<String, Value>,
     /// context_id from the latest sync. Required for actions on tabs under shared control.
