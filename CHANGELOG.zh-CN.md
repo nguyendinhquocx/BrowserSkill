@@ -5,9 +5,29 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ## [Unreleased]
 
+### 变更
+
+- 支持通过 `bsk plan -- fill @e1 'Ada Lovelace' click @e2` 或多行 `bsk plan --stdin <<'EOF'` 批量执行常见动作（涵盖 `click`、`hover`、`scroll`/`scroll-to`、`wait`/`wait-for-element`、`fill`、`select`、`press`、`wheel`、`drag` 以及 `--steps -`）。独立命令同步支持位置参数简写（`bsk fill @e1 'Ada'`、`bsk select @e2 'CN'`、`bsk press Enter @e3`、`bsk drag @e1 @e2`、`bsk screenshot out.png`、`bsk tab new "<url>"`）与常用别名（`goto`、`back`、`forward`、`scroll`、`eval`、`wait`、`tab switch|ls|rm`）。两种 plan 写法都在执行前校验全部步骤；带等待或保存完整回执时，`step` 和 `plan` 的默认终端输出也使用紧凑预览；本地参数错误直接指出具体问题。
+- 在 `target` 策略下的私有未共享 Agent Window 标签页中，显式导航（`open`、`navigate`、`reload`、`navigate-back`、`navigate-forward`，含 `bsk back && bsk forward && bsk reload` 连续导航链）、`bsk tab close` 与锚定 DOM 源元素的相对拖拽（`drag @e1 --dx ...`）现可直接凭有效控制上下文执行，无需手动传入单次消费的 `--observation`，且紧随其后的标签页操作（如 `bsk tab new`）会自动对齐已完成的导航文档，不再误报控制权变更；借用/人工介入标签页、`evaluate`、视觉坐标点击及显式传入 `--observation` 仍保持严格校验。同步更新 `SKILL.md`，将 `bsk plan --` / `--stdin` 批处理与 `&&` 链式调用提升为最高优先级。
+- CLI 的 `open`、`sync`、`step` 和 `plan` 默认启用 `--compact`。使用 `--full` 或 `--no-compact` 可恢复展开的 JSON。默认 `open`、`sync` 的 JSON 只在 `observation.text` 保留正文，去掉重复的 `vom`。当页面未变或仅有文本变更时，校验通过后可复用上一份完整观察，`post` 同样适用。
+- CLI 对大页面现优先按 8 KiB 软预算折叠独立纯文本与过长导航栏/页脚外壳（保留 `main`、`search`、`form`、`dialog`、`alert`、`status` 区域），超过 12 KiB 的预览会进一步裁剪，适用于导航后新观察以及 `bsk snapshot`、`bsk observe`。人类文本预览会提示 `[presentation truncated=true complete=false ...]`，`step` 和 `plan` 的部分结果继续标记 `post.presentation.filtered` 与 `post.observation.truncated`。传入 `--max-tokens 0` 可显式关闭采集预算与展示折叠；`--full` 与 `--json` 仍保留完整基线，兼容的守护进程继续省去本地 IPC 重复缓存正文。
+- `target` 策略下，`bsk step`、`bsk plan` 和人类文本 `bsk sync` 的同文档 `baseline` 更新现默认输出紧凑增量 VOM 差异（`@vom-diff 1`，`strategy=incremental_diff`），附带祖先上下文并折叠大段删除，同时在守护进程标签页缓存中保留完整新 VOM（可用 `bsk sync --full` 随时取回整页）。`step` 和 `plan` 的 `post` 回执同步暴露短别名 `obs` 与 `ctx`。
+- 从源头降低主流网页的 VOM Token 体积（`packages/vom`、`apps/extension`）：抑制无显式无障碍标签容器（含乱序子节点及 240 字符截断拼接，保留规范 `heading` 名称与 `[ctx: ...]` 以兼容配方匹配）的冗余派生名称，过滤装饰性 `ListMarker` 行，透传单控件纯包裹 `listitem` 与重复 `LabelText` 包装，裁剪空无名被动结构容器，并对无标签原生 `<select>` 下拉框折叠 `<option>` 子行且不再把选项文本拼进名称或误借前序复选框的 `<label>`。
+- 为数据读取与诊断类 CLI 命令增加默认标准输出体量保护及 `--out <file>` / `--full` 选项：`bsk read` 折叠多余 HTML 空白并将人类输出限制在 8 KiB；`bsk extract` 默认以紧凑表格/发现摘要输出（上限 12 KiB，人类默认省略 `row_sources`）；`bsk network` 与 `bsk console` 默认 `--limit` 降至 25，新增 `--failed`/`--url`（`network`）与 `--level`（`console`）过滤，并限制输出体积（人类 8 KiB / JSON 12 KiB）同时将 `next_since` 无损推进至最后输出条目；`bsk get-html` 人类默认上限调整为 16 KiB；`bsk evaluate` 人类标准输出安全上限为 24 KiB。同步更新 `SKILL.md` 及参考文档中的低 Token 列表提取与诊断指引。
+- `bsk open` 和 `bsk sync` 的文本状态行在有观察短别名时显示 `obs=oN`。在同一 target 会话中再次导航时，通过 `--observation` 传入当前标识。
+- 普通文本 `bsk sync` 跳过未变的缓存正文。使用 `--full` 可在指定预算内取回当前 VOM，缓存不可用时会重新读取并同步引用。
+- 将主 `SKILL.md` 入口字节上限提升至 3,500 字节，并在其中补齐高频 CLI 速查：`step`/`plan` 核心动作字段（`fill`、`select`、`press`、`wheel`、`wait-for-element`）、`open`/`navigate`/`navigate-back`/`navigate-forward`/`reload` 均需 `--observation oN`、`bsk read`/`extract` 最小示例以及常用 `bsk tab` 子命令；同时 `step`/`plan` 参数校验报错会在发出 RPC 前直接提示预期 JSON 字段格式。
+
 ### 修复
 
+- 后台输入就绪检查在隔离环境中使用浏览器的原生动画帧回调。页面暂停自身回调时，只要渲染器就绪便可接收原生输入，超时和取消仍会中止等待中的输入。
 - 修复页面的"显示密码"开关把输入框切换为 `type="text"` 后，`bsk observe`、`bsk sync`、`bsk read` 和 `bsk extract` 以明文返回密码的问题：此前快照会显示为 `textbox "Password" [filled] ="<密码>"`，#799 只修复了录制路径。现在 `name` 或 `id` 中包含 `password`、`passwd`、`passcode` 或 `pwd` 的文本输入框会继续隐藏其值（`="•••"`），与 `bsk fill` 已经保护的字段一致。这条规则同样用于 `bsk sync` 报告的字段变化和 `bsk record` 写入的填写步骤：这两处此前只在亲眼看到输入框类型变化时才隐藏密码，因此开始之前就已显示的密码，或开关用新的文本输入框替换原输入框的密码，都会以明文出现。email、search 等其他类型的输入框不受影响。
+- 修复 VOM 把只是提到 `document`、`window`、`function` 的普通文字从 `[ctx: …]` 和 `[field: …]` 里去掉的问题：`scan-document.pdf` 这样的文件名、`Job function (optional)` 这样的表单说明、`Delivery window. Mon–Fri` 这样的句子会被当成内联脚本，导致同名的 `Download` / `Edit` 按钮丢掉用来区分它们的行上下文。现在 `packages/vom` 的 `isNoisyText` 只匹配脚本语法（对 `document`/`window` 成员链的调用、赋值或比较，或函数声明）。
+- 修复调试网络证据在表单字段名为 `pass` 时（如 Drupal、Facebook 的登录表单）明文保留登录密码的问题：表单正文、JSON 正文和查询字符串中的 `pass=…` 现在与 `password`、`pwd` 一样被打码。现在，密码词位于组合字段名末尾（`current_pass`、`userPass`、`db-pass`）或带有确认字段的数字后缀（`pass1`、`password1`、`new_password2`）时也会被脱敏，例如 Drupal 的账号表单、WordPress 的重置密码表单以及 Django 的注册和修改密码表单。只是包含该词的字段名（如 `passport`、`bypass`、`pass_through`）保持不变。
+- 修复 `bsk record` 在上次观察之后页面发生变化、而中间没有录到步骤时（例如在实时筛选框中输入，或按整行高度滚动），把点击记到另一个元素上的问题：此前该步骤会使用点击位置上原有元素的引用、名称和行上下文（记成 `checkbox "Select Alice"` 而不是 `"Select Bob"`），回放时就会操作错误的行。现在如果该位置上的元素名称不同，而恰好有另一个元素具有被点击元素的角色和名称，步骤会改用那个元素。
+- 修复 `bsk record` 丢失从自动补全或组合框列表中所选选项的问题。此前点击选项时，录制器会在页面自己的点击处理程序把选项写入输入框之前就提交该输入框，因此轨迹只保留了已输入的前缀（`fill "new y"`），若未输入任何内容则不记录任何步骤；在高亮选项上按 Enter 或 Tab 也是如此。现在录制器会等页面处理完点击或 Enter 后，再记录输入框的新值；按 Tab 时则在输入框的 `change` 事件到达或失去焦点时重新读取它的值；如果页面在按 Tab 时清空了输入框，则保留已输入的文本，而不是丢掉这一步。如果输入框没有接收该选项（例如多选控件添加标签后清空输入框），则先记录已输入的文本，再记录对该选项的点击。
+- 修复 `click`、悬停和拖拽在没有任何遮挡时，以被遮挡为由拒绝部分 Web 组件控件的问题，例如 Shoelace 的 `sl-button`，以及中心显示图标组件（如 `sl-icon`）的普通按钮。此前指针检查不会从 shadow root 跨到其宿主元素，因此命中图标组件 shadow 树内部的点不算命中外层按钮；投射进组件的内容（标签文字、包裹它的 `<span>`、图标）也不算命中组件内部的按钮，每次重试都会同样失败。现在命中 shadow 树内部或投射内容的点会算作其所属控件，而真正遮挡控件的组件仍会阻止点击。
+- 修复对需要先滚动到视图内的虚拟列表行执行点击、`fill` 或 `select` 时，操作到另一条记录却仍报告成功的问题。在复用固定一批行元素的列表中，操作自身触发的滚动会让页面在行检查通过之后把该行重新绑定到另一条记录；在维护者的池化表格测试页上，点击 `ORD-0010` 选中的是 `ORD-0013`，对该行内控件执行 `fill` 或 `select` 改动的是 `ORD-0012`。现在会在指针输入前、`fill` 输入或写入值之前以及 `select` 更改选项之前再次检查该行，如果它已不再显示原来的记录，就以 `virtual_row_recycled` 拒绝这次操作。
 
 ## [0.7.0] - 2026-12-14
 
