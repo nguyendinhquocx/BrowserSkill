@@ -88,13 +88,17 @@ const STRUCTURAL_ROLES = new Set([
 /** Maximum length for names derived by joining descendant text without an ellipsis mark. */
 export const VOM_DERIVED_NAME_CAP = 240;
 
+// Private Use Area (BMP U+E000..U+F8FF and Supplementary PUA-A/B U+F0000..U+10FFFF),
+// used by icon fonts (FontAwesome, IcoMoon, Magento/Luma, Material Icons).
+const PUA_GLYPH_RE = /[\uE000-\uF8FF]|[\u{F0000}-\u{10FFFF}]/gu;
+
 export function isVomStructuralRole(role: string | undefined): boolean {
   return STRUCTURAL_ROLES.has(role?.toLowerCase() ?? "");
 }
 
 /** Normalize and JSON-escape a text string exactly as VOM renders node names. */
 export function encodeVomNameContent(value: string): string {
-  return JSON.stringify(value.replace(/\s+/g, " ").trim()).slice(1, -1);
+  return JSON.stringify(value.replace(PUA_GLYPH_RE, " ").replace(/\s+/g, " ").trim()).slice(1, -1);
 }
 
 const PRE_NAME_DRAG_HINTS = [" [draggable]", " [drop-target]", " [drag-handle]"] as const;
@@ -243,10 +247,11 @@ const SENSITIVE_MASK = "•••";
 const DEFAULT_MAX_DEPTH = Number.POSITIVE_INFINITY;
 const DEFAULT_MAX_TOKENS = Number.POSITIVE_INFINITY;
 const MAX_VALUE_LENGTH = 200;
-const MAX_CONTAINER_NAME_MATCH_VISITS = 512;
+const MAX_CONTAINER_NAME_MATCH_VISITS = 2048;
 const MAX_CUSTOM_RECOVERY_AREA = 180_000;
 const MAX_RECOVERABLE_SINGLE_INTENT_AREA = 360_000;
 const MAX_HANDLE_CONTEXT_ITEMS = 3;
+const MAX_HANDLE_CONTEXT_CHARS = 48;
 const MAX_SURFACE_ITEMS = 12;
 const MAX_SCOPE_LINES = 40;
 const RECOVERY_HANDLER_ATTRS = ["onclick", "onmousedown", "onkeydown", "onkeyup", "onkeypress"];
@@ -310,7 +315,17 @@ const REDUNDANT_NAME_CONTAINER_ROLES = new Set([
   "rowgroup",
   "row",
 ]);
+const AUTHOR_NAMED_LANDMARK_ROLES = new Set([
+  "main",
+  "navigation",
+  "banner",
+  "contentinfo",
+  "complementary",
+  "form",
+  "search",
+]);
 const PRUNABLE_EMPTY_CONTAINER_ROLES = new Set([
+  "alert",
   "paragraph",
   "group",
   "section",
@@ -336,8 +351,13 @@ const NON_CAPTION_VALIDATION_RE =
 const NON_CAPTION_ATTR_CLASS_RE =
   /(?:^|[-_\s])(?:err|error|errors|invalid|warn|warning|alert|feedback|helper|hint|unit|suffix|addon)(?:$|[-_\s])/i;
 
-function cleaned(value: string | undefined): string | undefined {
+function cleanedRaw(value: string | undefined): string | undefined {
   const trimmed = value?.replace(/\s+/g, " ").trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function cleaned(value: string | undefined): string | undefined {
+  const trimmed = value?.replace(PUA_GLYPH_RE, " ").replace(/\s+/g, " ").trim();
   return trimmed ? trimmed : undefined;
 }
 
@@ -549,7 +569,7 @@ const ICON_REFERENCE_MARKERS = new Set(["glyph", "icon", "icons", "symbol"]);
 const ICON_REFERENCE_DECORATORS = new Set(["fill", "filled", "line", "outline", "outlined"]);
 
 function iconReferenceName(value: string | undefined): string | undefined {
-  const reference = cleaned(value);
+  const reference = cleanedRaw(value);
   if (!reference) return undefined;
   const fragment = reference.includes("#") ? reference.slice(reference.lastIndexOf("#") + 1) : "";
   const tokens = (fragment || reference)
@@ -628,7 +648,8 @@ function recoveredRole(
   if (!explicitRecoverable && !hasHandler && !pointerRecoverable) return undefined;
 
   const hasName = (getName ? getName() : recoveryCandidateName(node, children)) !== undefined;
-  if (!hasName) return undefined;
+  const hasIconGlyphText = !hasName && Boolean(cleanedRaw(node.name) ?? cleanedRaw(node.text));
+  if (!hasName && !hasIconGlyphText) return undefined;
 
   if (explicitRecoverable) {
     return explicitRole === "switch" ||
@@ -719,6 +740,27 @@ const POPUP_OR_COMPOSITE_BOUNDARY_ROLES = new Set([
   "tree",
 ]);
 
+const INLINE_CONTROL_SKIN_TAGS = new Set(["span", "i", "em", "strong", "small", "b"]);
+
+function hasExplicitDomHandlerAttr(node: VomNode): boolean {
+  const attrs = node.attrs;
+  if (!attrs) return false;
+  return RECOVERY_HANDLER_ATTRS.some((key) => Object.prototype.hasOwnProperty.call(attrs, key));
+}
+
+function crossesControlSkinBoundary(node: VomNode): boolean {
+  const role = normalizedRole(node);
+  if (POPUP_OR_COMPOSITE_BOUNDARY_ROLES.has(role)) return true;
+  if (node.position !== "absolute" && node.position !== "fixed") return false;
+  const explicitRole = node.attrs?.role?.trim().toLowerCase() ?? "";
+  if (explicitRole && !SKIP_ROLES.has(explicitRole)) return true;
+  if (node.rect !== null && node.rect.w <= 2 && node.rect.h <= 2) return false;
+  if (INLINE_CONTROL_SKIN_TAGS.has(normalizedTag(node))) {
+    return hasExplicitAccessibleLabel(node) || hasExplicitDomHandlerAttr(node);
+  }
+  return true;
+}
+
 function pruneControlSkinRecoveries(
   children: ReadonlyMap<number | null, VomNode[]>,
   recoveredIds: Set<number>,
@@ -738,10 +780,7 @@ function pruneControlSkinRecoveries(
     visited.add(node.id);
 
     const role = normalizedRole(node);
-    const crossedBoundary =
-      POPUP_OR_COMPOSITE_BOUNDARY_ROLES.has(role) ||
-      node.position === "absolute" ||
-      node.position === "fixed";
+    const crossedBoundary = crossesControlSkinBoundary(node);
     const skinHere = !crossedBoundary && inControlSkin;
     const pointerSkinHere = !crossedBoundary && inheritedPointer && node.cursor === "pointer";
 
@@ -772,6 +811,131 @@ function pruneControlSkinRecoveries(
   }
 }
 
+function isExplicitInteractiveRecovery(node: VomNode): boolean {
+  if (isContentEditable(node) || isFocusable(node)) return true;
+  const explicitRole = node.attrs?.role?.trim().toLowerCase() ?? "";
+  if (
+    EXPLICIT_RECOVERY_ROLES.has(explicitRole) ||
+    explicitRole === "combobox" ||
+    explicitRole === "link"
+  ) {
+    return true;
+  }
+  return hasExplicitDomHandlerAttr(node) || hasExplicitAccessibleLabel(node);
+}
+
+function isTableDataCell(node: VomNode): boolean {
+  const role = normalizedRole(node);
+  const tag = normalizedTag(node);
+  return tag === "td" || role === "cell" || role === "gridcell";
+}
+
+function isTableRowNode(node: VomNode): boolean {
+  return normalizedTag(node) === "tr" || normalizedRole(node) === "row";
+}
+
+function findEnclosingRowForPassiveCell(
+  node: VomNode,
+  byId: ReadonlyMap<number, VomNode>,
+  parentMap: ReadonlyMap<number, number | null>,
+): { row: VomNode; cellId: number } | undefined {
+  let cell: VomNode | undefined;
+  if (isTableDataCell(node)) {
+    cell = node;
+  } else {
+    const role = normalizedRole(node);
+    if (role && !SKIP_ROLES.has(role) && role !== "statictext" && role !== "paragraph") {
+      return undefined;
+    }
+    let curId = parentMap.get(node.id) ?? null;
+    for (let hops = 0; curId !== null && hops < 4; hops += 1) {
+      const cur = byId.get(curId);
+      if (!cur || cur.frameId !== node.frameId) return undefined;
+      if (isSemanticReferenceNode(cur) || isExplicitInteractiveRecovery(cur)) return undefined;
+      if (isTableDataCell(cur)) {
+        cell = cur;
+        break;
+      }
+      const curRole = normalizedRole(cur);
+      if (curRole && !SKIP_ROLES.has(curRole) && curRole !== "paragraph") return undefined;
+      curId = parentMap.get(curId) ?? null;
+    }
+  }
+  if (!cell || isExplicitInteractiveRecovery(cell)) return undefined;
+
+  let curId = parentMap.get(cell.id) ?? null;
+  for (let hops = 0; curId !== null && hops < 2; hops += 1) {
+    const cur = byId.get(curId);
+    if (!cur || cur.frameId !== node.frameId) return undefined;
+    if (isTableRowNode(cur)) return { row: cur, cellId: cell.id };
+    curId = parentMap.get(curId) ?? null;
+  }
+  return undefined;
+}
+
+/**
+ * Collapse repeated passive cell refs only when the row itself is clickable.
+ * An unrelated action (e.g. Delete) cannot substitute for opening the row.
+ */
+function prunePassiveTableCellRecoveries(
+  byId: ReadonlyMap<number, VomNode>,
+  parentMap: ReadonlyMap<number, number | null>,
+  recoveredIds: Set<number>,
+): Set<number> {
+  const suppressed = new Set<number>();
+  const candidatesByRow = new Map<
+    number,
+    { row: VomNode; entries: Array<{ nodeId: number; cellId: number }> }
+  >();
+  for (const nodeId of recoveredIds) {
+    const node = byId.get(nodeId);
+    if (!node || isExplicitInteractiveRecovery(node)) continue;
+    const match = findEnclosingRowForPassiveCell(node, byId, parentMap);
+    if (!match || (!hasRecoveryHandler(match.row) && match.row.cursor !== "pointer")) continue;
+    let bucket = candidatesByRow.get(match.row.id);
+    if (!bucket) {
+      bucket = { row: match.row, entries: [] };
+      candidatesByRow.set(match.row.id, bucket);
+    }
+    bucket.entries.push({ nodeId, cellId: match.cellId });
+  }
+  if (candidatesByRow.size === 0) return suppressed;
+
+  // A surviving nested recovery will prune its ancestor later. In that case
+  // (or when a native control blocked row recovery), retain a data-cell ref.
+  const rowsWithControls = new Set<number>();
+  for (const id of recoveredIds) {
+    const node = byId.get(id);
+    if (!node || !isExplicitInteractiveRecovery(node)) continue;
+    let curId = parentMap.get(id) ?? null;
+    for (let hops = 0; curId !== null && hops < 6; hops += 1) {
+      const cur = byId.get(curId);
+      if (!cur || cur.frameId !== node.frameId) break;
+      if (isTableRowNode(cur)) {
+        rowsWithControls.add(curId);
+        break;
+      }
+      curId = parentMap.get(curId) ?? null;
+    }
+  }
+
+  for (const [rowId, { row, entries }] of candidatesByRow) {
+    if (!entries.some((entry) => entry.cellId !== entries[0].cellId)) continue;
+    const useRow =
+      recoveredIds.has(rowId) && row.referenceable !== false && !rowsWithControls.has(rowId);
+    const fallback = useRow
+      ? undefined
+      : entries.find(({ nodeId }) => byId.get(nodeId)?.referenceable !== false);
+    for (const { nodeId } of entries) {
+      if (nodeId !== fallback?.nodeId) {
+        recoveredIds.delete(nodeId);
+        suppressed.add(nodeId);
+      }
+    }
+  }
+  return suppressed;
+}
+
 export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
   // CSS cursors inherit. Expose the handle once instead of assigning refs to
   // every decorative span inside it; retain explicit nested draggable/drop cues.
@@ -797,6 +961,7 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
   for (const node of nodes) {
     // Drag evidence adds a capability; it must not suppress existing role/name recovery.
     if (
+      !node.rowActionSuppressed &&
       !isSemanticReferenceNode(node) &&
       passesStaticRecoveryGuards(node) &&
       !editableContent.has(node.id)
@@ -845,6 +1010,23 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
   if (recoveredIds.size === 0) return nodes;
 
   const byId = new Map(nodes.map((node) => [node.id, node]));
+  const suppressedCells = prunePassiveTableCellRecoveries(byId, parentMap, recoveredIds);
+
+  // Never let a nameless icon-only child recovery clobber a named clickable ancestor.
+  for (const nodeId of [...recoveredIds]) {
+    if (recoveredNameById.has(nodeId)) continue;
+    let current = parentMap.get(nodeId) ?? null;
+    let guard = 0;
+    while (current !== null && guard <= parentMap.size) {
+      if (recoveredIds.has(current) && recoveredNameById.has(current)) {
+        recoveredIds.delete(nodeId);
+        break;
+      }
+      current = parentMap.get(current) ?? null;
+      guard += 1;
+    }
+  }
+
   const prunedAncestors = new Set<number>();
   for (const nodeId of [...recoveredIds]) {
     let current = parentMap.get(nodeId) ?? null;
@@ -860,6 +1042,7 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
   }
 
   return nodes.map((node) => {
+    if (suppressedCells.has(node.id)) return { ...node, rowActionSuppressed: true };
     if (!recoveredIds.has(node.id)) return node;
     return {
       ...node,
@@ -933,12 +1116,122 @@ function needsHandleContext(nodeName: string, duplicateRefNames: Set<string>): b
   return duplicateRefNames.has(key);
 }
 
-function contextLabel(node: VomNode, targetName: string): string | undefined {
-  if (!CONTEXT_LABEL_ROLES.has(normalizedRole(node))) return undefined;
-  return weakContextText(
-    cleaned(node.name) ?? cleaned(node.text) ?? cleaned(node.nearbyText),
+function capContextText(raw: string, maxChars = MAX_HANDLE_CONTEXT_CHARS): string {
+  const cps = [...raw];
+  if (cps.length <= maxChars) return raw;
+  let cut = cps.slice(0, maxChars).join("").trimEnd();
+  // Prefer a clean word boundary when trimming space-separated prose.
+  const lastSpace = cut.lastIndexOf(" ");
+  if (lastSpace >= Math.floor(maxChars * 0.6)) {
+    cut = cut.slice(0, lastSpace).trimEnd();
+  }
+  return `${cut}…`;
+}
+
+function rowAnchorContext(node: VomNode, targetName: string): string | undefined {
+  const anchor = cleanSemanticText(node.rowAnchor);
+  if (!anchor) return undefined;
+  const key = normalizeContextKey(anchor);
+  if (
+    !key ||
+    key === normalizeContextKey(targetName) ||
+    key.startsWith("ctx_") ||
+    WEAK_ACTION_LABELS.has(key)
+  ) {
+    return undefined;
+  }
+  return capContextText(anchor);
+}
+
+function conciseRowContext(
+  row: VomNode,
+  target: VomNode,
+  targetName: string,
+  state: RenderState,
+): string | undefined {
+  const anchor = rowAnchorContext(target, targetName);
+  if (anchor) return anchor;
+
+  const full = weakContextText(
+    cleaned(row.name) ?? cleaned(row.text) ?? cleaned(row.nearbyText),
     targetName,
   );
+  if (full && [...full].length <= MAX_HANDLE_CONTEXT_CHARS) return full;
+
+  // Long row text (e.g. multi-column admin tables): prefer the leading non-action cell key
+  // (allowing numeric record/order IDs like "000000245") instead of concatenating all columns.
+  const targetKey = normalizeContextKey(targetName);
+  for (const child of state.children.get(row.id) ?? []) {
+    // The retained row-opening cell can still supply the record key.
+    if (
+      child.id === target.id ||
+      (isVomReferenceNode(child) && isExplicitInteractiveRecovery(child))
+    )
+      continue;
+    const childRole = normalizedRole(child);
+    if (!TABLE_CELL_ROLES.has(childRole) && normalizedTag(child) !== "td") continue;
+    if (state.hasInteractiveDescendant.has(child.id)) continue;
+    const cellText = cleanSemanticText(collectSubtreeText(child, state.children));
+    if (!cellText) continue;
+    const key = normalizeContextKey(cellText);
+    if (!key || key === targetKey || WEAK_ACTION_LABELS.has(key)) continue;
+    return capContextText(cellText);
+  }
+  return full ? capContextText(full) : undefined;
+}
+
+function conciseContainerContext(
+  container: VomNode,
+  target: VomNode,
+  targetName: string,
+  state: RenderState,
+): string | undefined {
+  if (isTableRowNode(container)) {
+    return conciseRowContext(container, target, targetName, state);
+  }
+  const full = weakContextText(
+    cleaned(container.name) ?? cleaned(container.text) ?? cleaned(container.nearbyText),
+    targetName,
+  );
+  if (!full) return undefined;
+  if ([...full].length <= MAX_HANDLE_CONTEXT_CHARS) return full;
+
+  // Long non-row container (e.g. a comment thread/article with full body text):
+  // prefer a concise leading header/meta label over repeating the entire body.
+  const queue = [...(state.children.get(container.id) ?? [])];
+  for (let scanned = 0; scanned < queue.length && scanned < 12; scanned += 1) {
+    const child = queue[scanned];
+    if (child.id === target.id || !sharesContextScope(target, child)) continue;
+    if (isVomReferenceNode(child) || isContextBoundary(child)) continue;
+    const label = weakLabelContext(child, targetName);
+    if (label && [...label].length <= MAX_HANDLE_CONTEXT_CHARS) {
+      return label;
+    }
+    const childRole = normalizedRole(child);
+    if (
+      childRole === "heading" ||
+      normalizedTag(child) === "header" ||
+      normalizedTag(child) === "time"
+    ) {
+      if (label) return capContextText(label);
+    }
+    if (!label || [...label].length > MAX_HANDLE_CONTEXT_CHARS) {
+      for (const grand of state.children.get(child.id) ?? []) {
+        if (queue.length < 16) queue.push(grand);
+      }
+    }
+  }
+  return capContextText(full);
+}
+
+function contextLabel(
+  node: VomNode,
+  target: VomNode,
+  targetName: string,
+  state: RenderState,
+): string | undefined {
+  if (!CONTEXT_LABEL_ROLES.has(normalizedRole(node))) return undefined;
+  return conciseContainerContext(node, target, targetName, state);
 }
 
 function weakLabelContext(node: VomNode, targetName: string): string | undefined {
@@ -1001,12 +1294,13 @@ function dedupeContexts(contexts: ContextCandidate[]): string[] {
   for (const ctx of sorted) {
     const clean = cleanSemanticText(ctx.text);
     if (!clean) continue;
-    const key = normalizeContextKey(clean);
+    const capped = capContextText(clean);
+    const key = normalizeContextKey(capped);
     const category = `${ctx.source}:${contextCategory(key)}`;
     if (!key || seen.has(key) || seenCategories.has(category)) continue;
     seen.add(key);
     seenCategories.add(category);
-    unique.push(clean);
+    unique.push(capped);
     if (unique.length >= 1) break;
   }
   return unique;
@@ -1054,7 +1348,7 @@ function collectOwnedContext(
     const parent = state.nodesById.get(current);
     if (!parent || isDocumentRootContextStop(parent)) break;
     if (!sharesContextScope(node, parent)) break;
-    const label = contextLabel(parent, nodeName);
+    const label = contextLabel(parent, node, nodeName, state);
     if (label) contexts.push({ text: label, source: "owned", order: contexts.length });
     current = state.parentMap.get(current) ?? null;
     guard += 1;
@@ -1137,7 +1431,7 @@ function collectDomContext(
       ancestor &&
       sharesContextScope(node, ancestor) &&
       !isVomReferenceNode(ancestor) &&
-      weakContextText(cleaned(ancestor.text) ?? cleaned(ancestor.name), nodeName);
+      conciseContainerContext(ancestor, node, nodeName, state);
     if (owned) return [{ text: owned, source: "dom", order: 0 }];
     const contexts: ContextCandidate[] = [];
     for (const candidate of byParent?.get(ancestorId) ?? []) {
@@ -1154,6 +1448,8 @@ function collectDomContext(
 function handleContext(node: VomNode, state: RenderState): string[] {
   const name = cleaned(node.name);
   if (!name || !needsHandleContext(name, state.duplicateRefNames)) return [];
+  const rowAnchor = rowAnchorContext(node, name);
+  if (rowAnchor) return [rowAnchor];
   // Semantic/AX order can flatten a card and place its text after the CTA.
   // Prefer raw DOM containment in either order over preceding unrelated rows.
   if (node.domAncestorIds?.length) return dedupeContexts(collectDomContext(node, name, state));
@@ -1189,7 +1485,7 @@ function formatInlineSelectOptions(node: VomNode, state?: RenderState): string |
   }
   if (!state) return undefined;
   const specs: string[] = [];
-  const selVal = cleaned(node.value);
+  const selVal = cleanedRaw(node.value);
   const stack = [...(state.children.get(node.id) ?? [])].reverse();
   while (stack.length > 0) {
     const child = stack.pop() as VomNode;
@@ -1251,7 +1547,7 @@ function renderNodeLine(
     line += ` [→ ${node.href}]`;
   }
 
-  const rawValue = cleaned(node.value);
+  const rawValue = cleanedRaw(node.value);
   const role = normalizedRole(node);
   const fillable = ["textbox", "searchbox"].includes(role);
   if (node.disabled) line += " [disabled]";
@@ -1264,7 +1560,7 @@ function renderNodeLine(
   if (fillable) {
     line += ` [${node.inputState ?? (rawValue === undefined ? "empty" : "filled")}]`;
   }
-  const placeholder = cleaned(node.placeholder);
+  const placeholder = cleanedRaw(node.placeholder);
   if (placeholder) line += ` placeholder=${JSON.stringify(placeholder)}`;
   const suppressSyntheticCheckableValue =
     node.checked !== undefined &&
@@ -1350,7 +1646,7 @@ function descendantTextCoveredByName(node: VomNode, state: RenderState): boolean
   while (stack.length > 0) {
     const child = stack.pop() as VomNode;
     if (isVomReferenceNode(child)) return false;
-    const text = cleaned(child.name) ?? cleaned(child.text) ?? cleaned(child.value);
+    const text = cleaned(child.name) ?? cleaned(child.text) ?? cleanedRaw(child.value);
     if (text) texts.push(text);
     stack.push(...(state.children.get(child.id) ?? []));
   }
@@ -1427,14 +1723,14 @@ function collectSubtreeText(node: VomNode, children: Map<number | null, VomNode[
   const kids = children.get(node.id) ?? [];
   const ownName = cleaned(node.name);
   if (kids.length === 0) {
-    return ownName ?? cleaned(node.text) ?? cleaned(node.value) ?? "";
+    return ownName ?? cleaned(node.text) ?? cleanedRaw(node.value) ?? "";
   }
   const kidTexts = kids.map((child) => collectSubtreeText(child, children)).filter(Boolean);
   if (ownName && (kidTexts.length === 0 || kidTexts.every((text) => ownName.includes(text)))) {
     return ownName;
   }
   if (kidTexts.length > 0) return kidTexts.join(" ");
-  return ownName ?? cleaned(node.text) ?? cleaned(node.value) ?? "";
+  return ownName ?? cleaned(node.text) ?? cleanedRaw(node.value) ?? "";
 }
 
 function* renderTreeRows(
@@ -2027,8 +2323,8 @@ function redundantLabelWrapperEchoIds(
     node.disabled ||
     node.readonly ||
     node.checked !== undefined ||
-    cleaned(node.value) !== undefined ||
-    cleaned(node.placeholder) !== undefined ||
+    cleanedRaw(node.value) !== undefined ||
+    cleanedRaw(node.placeholder) !== undefined ||
     state.scopeMap.has(node.id) ||
     state.surfaceMap.has(node.id)
   ) {
@@ -2087,8 +2383,8 @@ function isTransparentSingleRefListItem(
     node.disabled ||
     node.readonly ||
     node.checked !== undefined ||
-    cleaned(node.value) !== undefined ||
-    cleaned(node.placeholder) !== undefined ||
+    cleanedRaw(node.value) !== undefined ||
+    cleanedRaw(node.placeholder) !== undefined ||
     state.scopeMap.has(node.id) ||
     state.surfaceMap.has(node.id)
   ) {
@@ -2156,6 +2452,8 @@ function shouldSuppressContainerDerivedName(
   }
   if (uncovered === 0) return false;
 
+  const initialUncovered = uncovered;
+
   const mayBeTruncated = name.length >= VOM_DERIVED_NAME_CAP - 4;
   let tailStart = name.length;
   if (mayBeTruncated) {
@@ -2199,7 +2497,7 @@ function shouldSuppressContainerDerivedName(
   for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
 
   while (stack.length > 0 && uncovered > 0) {
-    if (++visits > MAX_CONTAINER_NAME_MATCH_VISITS) return false;
+    if (++visits > MAX_CONTAINER_NAME_MATCH_VISITS) break;
     const desc = stack.pop()!;
     if (state.consumedCaptionIds.has(desc.id)) continue;
 
@@ -2232,6 +2530,10 @@ function shouldSuppressContainerDerivedName(
     if (!isDerivedContainer) {
       markPiece(descName);
     }
+    const boundField = !descName ? state.boundFieldLabels.get(desc.id) : undefined;
+    if (boundField) {
+      markPiece(boundField);
+    }
 
     if (
       (isRef && shouldSkipRedundantRefChildren(desc, state)) ||
@@ -2243,7 +2545,10 @@ function shouldSuppressContainerDerivedName(
     for (let i = descKids.length - 1; i >= 0; i -= 1) stack.push(descKids[i]);
   }
 
-  return uncovered === 0;
+  return (
+    uncovered === 0 ||
+    (AUTHOR_NAMED_LANDMARK_ROLES.has(role) && mayBeTruncated && uncovered < initialUncovered)
+  );
 }
 
 function pruneEmptyPassiveContainers(
@@ -2293,8 +2598,8 @@ function pruneEmptyPassiveContainers(
       !isVomReferenceNode(node) &&
       !state.visualAncestors.has(node.id) &&
       !cleaned(node.name) &&
-      !cleaned(node.value) &&
-      !cleaned(node.placeholder) &&
+      !cleanedRaw(node.value) &&
+      !cleanedRaw(node.placeholder) &&
       !node.disabled &&
       !node.readonly &&
       node.checked === undefined &&
