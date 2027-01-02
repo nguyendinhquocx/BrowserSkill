@@ -9,49 +9,115 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - name: Sync fork with upstream
         env:
           GH_TOKEN: ${{ github.token }}
+          FORK_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          set -e
-          FORK_BRANCH="${{ github.event.repository.default_branch }}"
-          UPSTREAM=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name')
-          if [ -z "$UPSTREAM" ] || [ "$UPSTREAM" = "null" ]; then
+          set -euo pipefail
+          UPSTREAM=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name // ""')
+          if [ -z "$UPSTREAM" ]; then
             echo "No parent repository found for $GITHUB_REPOSITORY. Skipping."
             exit 0
           fi
-
-          echo "Configuring upstream remote: $UPSTREAM..."
-          git remote add upstream "https://github.com/$UPSTREAM.git" || true
-
           UPSTREAM_BRANCH=$(gh api "repos/$UPSTREAM" --jq '.default_branch // "main"')
-          echo "Fetching upstream/$UPSTREAM_BRANCH..."
-          git fetch upstream "$UPSTREAM_BRANCH"
-
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          UP="upstream/$UPSTREAM_BRANCH"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # MERGE-THẲNG-MAIN: luôn merge upstream vào FORK_BRANCH.
-          PRE_MERGE=$(git rev-parse HEAD)
-          if ! git merge "upstream/$UPSTREAM_BRANCH" --no-edit -X ours; then
-            git diff --name-only --diff-filter=U | while read f; do
-              git checkout "$PRE_MERGE" -- "$f" 2>/dev/null || rm -f "$f"
-              git add "$f" 2>/dev/null || true
+          # Commits on a ref that upstream does not have, not made by this bot and
+          # touching something outside .github/workflows = somebody's own code.
+          own_commits() {
+            git log --no-merges --format='%ae %h %s' "$UP..$1" -- . ':(exclude).github/workflows' |
+              awk 'index($1, "github-actions[bot]@") == 0'
+            local sha email parent from_upstream
+            git log --merges --format='%H %ae' "$UP..$1" | while read -r sha email; do
+              case "$email" in *"github-actions[bot]@"*) continue ;; esac
+              # A merge is harmless only if it took the content of an upstream parent
+              # as is. "-s ours" or a hand-resolved merge keeps something else.
+              from_upstream=0
+              for parent in $(git rev-parse "$sha^@"); do
+                if git merge-base --is-ancestor "$parent" "$UP" &&
+                  git diff --quiet "$parent" "$sha" -- . ':(exclude).github/workflows'; then
+                  from_upstream=1
+                fi
+              done
+              if [ "$from_upstream" = 0 ]; then
+                git log -1 --format='%ae %h %s' "$sha"
+              fi
             done
-            git commit --no-edit --no-verify || true
+          }
+
+          # Commit on top of HEAD whose content is exactly upstream, except that
+          # .github/workflows stays as in $1 (GITHUB_TOKEN may not change workflows).
+          # Fast-forward only: history is kept and nothing is force-pushed.
+          commit_upstream_tree() {
+            local keep
+            keep=$(git rev-parse "$1")
+            git merge -s ours --no-ff --no-commit --allow-unrelated-histories "$UP"
+            git read-tree --reset -u "$UP"
+            git rm -r -q -f --ignore-unmatch .github/workflows
+            if git cat-file -e "$keep:.github/workflows" 2>/dev/null; then
+              git checkout "$keep" -- .github/workflows
+            fi
+            git commit --no-verify -m "chore: sync $UPSTREAM@$(git rev-parse --short "$UP")"
+          }
+
+          OWN=$(own_commits HEAD)
+          if [ -z "$OWN" ]; then
+            if git merge-base --is-ancestor "$UP" HEAD; then
+              echo "$FORK_BRANCH is already up to date."
+              exit 0
+            fi
+            commit_upstream_tree HEAD
+            git push origin "HEAD:refs/heads/$FORK_BRANCH"
+            echo "Sync completed: $FORK_BRANCH now matches $UP."
+            exit 0
           fi
-          # Preserve .github/workflows/ về pre-merge state (GITHUB_TOKEN restriction — xem comment đầu template)
-          git rm -r -q --ignore-unmatch .github/workflows 2>/dev/null || true
-          git checkout "$PRE_MERGE" -- .github/workflows 2>/dev/null || true
-          git add .github/workflows 2>/dev/null || true
-          git diff --cached --quiet HEAD || git commit -m "chore: preserve fork workflows (pre-merge state)" --no-verify || true
-          git push origin "$FORK_BRANCH"
-          echo "Sync completed: $FORK_BRANCH merged with upstream/$UPSTREAM_BRANCH."
-          echo "All done."
+
+          echo "::warning::Custom fork: $FORK_BRANCH is left untouched, upstream goes to branch 'upstream'."
+          printf '%s\n' "$OWN" | cut -d' ' -f2- | sed -n '1,20p'
+          FORK_HEAD=$(git rev-parse HEAD)
+          if git ls-remote --exit-code --heads origin upstream >/dev/null 2>&1; then
+            git fetch origin refs/heads/upstream:refs/remotes/origin/upstream
+            # Safe to move only if the tip is the bot's own commit or already part of
+            # upstream. Anything else was put there by somebody.
+            TIP_EMAIL=$(git log -1 --format='%ae' origin/upstream)
+            if [[ "$TIP_EMAIL" != *"github-actions[bot]@"* ]] && ! git merge-base --is-ancestor origin/upstream "$UP"; then
+              echo "::error::Branch 'upstream' holds its own commits; owner review required."
+              exit 1
+            fi
+            if git merge-base --is-ancestor "$UP" origin/upstream; then
+              echo "Branch 'upstream' is already up to date."
+              exit 0
+            fi
+            git checkout -q --detach origin/upstream
+          else
+            git checkout -q --detach "$UP"
+            # New branch: only the workflow files differ from upstream.
+            git rm -r -q -f --ignore-unmatch .github/workflows
+            if git cat-file -e "$FORK_HEAD:.github/workflows" 2>/dev/null; then
+              git checkout "$FORK_HEAD" -- .github/workflows
+            fi
+            # Always end on a bot commit so the next run can recognise the branch.
+            git commit -q --allow-empty --no-verify -m "chore: upstream mirror with fork workflows"
+            git push origin "HEAD:refs/heads/upstream"
+            echo "Sync completed: branch 'upstream' created from $UP."
+            exit 0
+          fi
+          commit_upstream_tree "$FORK_HEAD"
+          git push origin "HEAD:refs/heads/upstream"
+          echo "Sync completed: branch 'upstream' now matches $UP."
